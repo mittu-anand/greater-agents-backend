@@ -1,0 +1,57 @@
+version: "3.9"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: taip-farm-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: taip_farm
+      POSTGRES_USER: taip
+      POSTGRES_PASSWORD: taip_local
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U taip -d taip_farm"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: taip-farm-redis
+    restart: unless-stopped
+    command: redis-server --appendonly yes
+    ports:
+      - "6379:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  taip-farm-api:
+    build:
+      context: ./greater-agent-backend
+      dockerfile: Dockerfile
+    container_name: taip-farm-api
+    restart: unless-stopped
+    ports:
+      - "3001:3001"
+    env_file: ./greater-agent-backend/.env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+asyncpg://taip:taip_local@postgres:5432/taip_farm
+      REDIS_URL: redis://redis:6379
+
+volumes:
+  pgdata:
+  redisdata:
