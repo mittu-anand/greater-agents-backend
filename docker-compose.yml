@@ -34,23 +34,21 @@ services:
       timeout: 3s
       retries: 10
 
-  taip-farm-api:
-    build:
-      context: ./greater-agent-backend
-      dockerfile: Dockerfile
-    container_name: taip-farm-api
-    restart: unless-stopped
-    ports:
-      - "3001:3001"
-    env_file: ./greater-agent-backend/.env
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-    environment:
-      DATABASE_URL: postgresql+asyncpg://taip:taip_local@postgres:5432/taip_farm
-      REDIS_URL: redis://redis:6379
+  # keycloak: disabled for now — enable when ready
+  # keycloak:
+  #   image: quay.io/keycloak/keycloak:24.0
+  #   container_name: greater-agents-keycloak
+  #   restart: unless-stopped
+  #   command: start-dev
+  #   environment:
+  #     KEYCLOAK_ADMIN: admin
+  #     KEYCLOAK_ADMIN_PASSWORD: admin
+  #     KC_DB: dev-mem
+  #     KC_HOSTNAME_STRICT: "false"
+  #     KC_HTTP_ENABLED: "true"
+  #     KC_HTTP_PORT: "8180"
+  #   ports:
+  #     - "8180:8180"
 
 volumes:
   pgdata:

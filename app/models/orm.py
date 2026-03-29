@@ -11,13 +11,30 @@ def new_id() -> str:
     return str(uuid.uuid4())
 
 
+class User(Base):
+    __tablename__ = "users"
+    id:            Mapped[str]        = mapped_column(String, primary_key=True, default=new_id)
+    email:         Mapped[str]        = mapped_column(String, unique=True, nullable=False)
+    name:          Mapped[str]        = mapped_column(String, default="")
+    picture:       Mapped[str]        = mapped_column(String, default="")
+    google_id:     Mapped[str | None] = mapped_column(String, unique=True, nullable=True)
+    password_hash: Mapped[str | None] = mapped_column(String, nullable=True)
+    is_verified:   Mapped[bool]       = mapped_column(Boolean, default=False)
+    created_at:    Mapped[datetime]   = mapped_column(DateTime(timezone=True), default=now_utc)
+    last_login:    Mapped[datetime]   = mapped_column(DateTime(timezone=True), default=now_utc)
+
+
 class Farm(Base):
     __tablename__ = "farms"
-    id:          Mapped[str]      = mapped_column(String, primary_key=True, default=new_id)
-    name:        Mapped[str]      = mapped_column(String, nullable=False)
-    description: Mapped[str]      = mapped_column(Text, default="")
-    target_type: Mapped[str]      = mapped_column(String, nullable=False)
-    created_at:  Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
+    id:               Mapped[str]      = mapped_column(String, primary_key=True, default=new_id)
+    name:             Mapped[str]      = mapped_column(String, nullable=False)
+    description:      Mapped[str]      = mapped_column(Text, default="")
+    target_type:      Mapped[str]      = mapped_column(String, nullable=False)
+    deploy_strategy:  Mapped[str]      = mapped_column(String, default="build")   # "build" | "pull"
+    docker_image:     Mapped[str]      = mapped_column(String, default="")        # e.g. ghcr.io/org/agent-service:latest
+    registry_user:    Mapped[str]      = mapped_column(String, default="")
+    registry_token:   Mapped[str]      = mapped_column(Text, default="")
+    created_at:       Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
 
     agents:      Mapped[list["Agent"]]      = relationship(back_populates="farm", foreign_keys="Agent.farm_id")
     servers:     Mapped[list["Server"]]     = relationship(back_populates="farm", cascade="all, delete-orphan")
