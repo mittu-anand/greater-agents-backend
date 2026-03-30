@@ -1,0 +1,58 @@
+version: "3.9"
+
+# Greater Agents — production stack on Linode
+# Usage:
+#   1. Copy .env.prod to .env on the server and fill in values
+#   2. docker compose -f docker-compose.prod.yml up -d
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: greater-agents-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: taip_farm
+      POSTGRES_USER: taip
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-taip_local}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U taip -d taip_farm"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: greater-agents-redis
+    restart: unless-stopped
+    command: redis-server --appendonly yes
+    volumes:
+      - redisdata:/data
+
+  backend:
+    image: rockingcoder/greater-agents-backend:latest
+    container_name: greater-agents-backend
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "3001:3001"
+    environment:
+      DATABASE_URL: postgresql+asyncpg://taip:${DB_PASSWORD:-taip_local}@postgres:5432/taip_farm
+      REDIS_URL: redis://redis:6379
+      JWT_SECRET: ${JWT_SECRET}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      FRONTEND_URL: ${FRONTEND_URL:-http://139.162.173.12:5174}
+      BACKEND_URL: http://139.162.173.12:3001
+      AGENT_REPO_URL: ${AGENT_REPO_URL:-https://github.com/mittu-anand/greater-agents-agent-service.git}
+      AGENT_REPO_BRANCH: main
+      AGENT_PORT_START: "9000"
+      AGENT_PORT_END: "9999"
+      AGENT_HEALTH_TIMEOUT: "120"
+
+volumes:
+  pgdata:
+  redisdata:

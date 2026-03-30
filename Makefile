@@ -7,7 +7,6 @@ dev:
 	@echo " ready."
 	alembic upgrade head
 	uvicorn app.main:app --host 0.0.0.0 --port 3001 --reload
-
 seed:
 	python -m app.seed
 

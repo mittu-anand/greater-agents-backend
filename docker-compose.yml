@@ -34,24 +34,80 @@ services:
       timeout: 3s
       retries: 10
 
-  taip-farm-api:
+  # ── Infisical secret management ───────────────────────────────────────────
+  infisical-postgres:
+    image: postgres:14-alpine
+    container_name: infisical-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: infisical
+      POSTGRES_USER: infisical
+      POSTGRES_PASSWORD: infisical_local
+    volumes:
+      - infisical-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U infisical -d infisical"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  infisical-redis:
+    image: redis:7-alpine
+    container_name: infisical-redis
+    restart: unless-stopped
+    command: redis-server --appendonly yes
+    volumes:
+      - infisical-redisdata:/data
+
+  infisical:
+    image: infisical/infisical:latest-postgres
+    container_name: infisical
+    restart: unless-stopped
+    depends_on:
+      infisical-postgres:
+        condition: service_healthy
+    ports:
+      - "8888:8080"
+    environment:
+      NODE_ENV: production
+      DB_CONNECTION_URI: postgres://infisical:infisical_local@infisical-postgres:5432/infisical
+      REDIS_URL: redis://infisical-redis:6379
+      # Generate with: openssl rand -hex 32
+      ENCRYPTION_KEY: "your-32-char-hex-encryption-key-here"
+      AUTH_SECRET: "your-32-char-hex-auth-secret-here"
+      SITE_URL: "http://localhost:8888"
+      # Email (optional — skip for local dev)
+      SMTP_HOST: ""
+      SMTP_PORT: ""
+      SMTP_FROM_ADDRESS: ""
+      SMTP_FROM_NAME: ""
+      SMTP_USERNAME: ""
+      SMTP_PASSWORD: ""
+
+  # ── Credential service ───────────────────────────────────────────────────
+  credential-service:
     build:
-      context: ./greater-agent-backend
+      context: ../../greater-agents-credential-service
       dockerfile: Dockerfile
-    container_name: taip-farm-api
+    container_name: greater-agents-credentials
     restart: unless-stopped
     ports:
-      - "3001:3001"
-    env_file: ./greater-agent-backend/.env
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
+      - "8002:8002"
     environment:
-      DATABASE_URL: postgresql+asyncpg://taip:taip_local@postgres:5432/taip_farm
-      REDIS_URL: redis://redis:6379
+      CREDENTIAL_PROVIDER: database
+      DATABASE_URL: sqlite+aiosqlite:///./credentials.db
+      # Generate: python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+      CREDENTIAL_ENCRYPTION_KEY: "your-fernet-key-here"
+      PORT: "8002"
+    volumes:
+      - credential-data:/app
+
+  # ── Infisical (optional — set CREDENTIAL_PROVIDER=infisical in credential-service) ──
+  # infisical: ...
 
 volumes:
   pgdata:
   redisdata:
+  infisical-pgdata:
+  infisical-redisdata:
+  credential-data:

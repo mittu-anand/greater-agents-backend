@@ -16,7 +16,7 @@ from app.schemas import (
     AgentCreate, AgentOut, AgentRunOut, LogLineOut,
     AgentAssign, AgentSkillOut, SkillApply,
 )
-from app.services.ssh_deploy import deploy_agent_streaming, stop_agent_docker, SSHDeployError
+from app.services.ssh_deploy import deploy_agent_streaming, stop_agent_docker, stop_agent_streaming, SSHDeployError
 
 router = APIRouter(tags=["agents"])
 ws_deploy_router = APIRouter(tags=["websocket"])  # registered without /api prefix
@@ -80,7 +80,17 @@ async def create_agent(body: AgentCreate, db: AsyncSession = Depends(get_db)):
     db.add(agent)
     await db.flush()
     for t in body.tools:
-        db.add(AgentTool(agent_id=agent.id, **t))
+        # Wizard sends {tool_id, tool_type, config} — map to AgentTool fields
+        tool_id = t.get("tool_id", "")
+        db.add(AgentTool(
+            agent_id=agent.id,
+            tool_type=t.get("tool_type", "mcp"),
+            name=tool_id,
+            display_name=t.get("display_name", tool_id),
+            config=t.get("config", {}),
+            source_type=t.get("source_type"),
+            source_id=tool_id,
+        ))
     agent.tool_count = len(body.tools)
     await db.commit()
     await db.refresh(agent, ["tools"])
@@ -103,6 +113,22 @@ async def delete_agent(agent_id: str, db: AsyncSession = Depends(get_db)):
         raise HTTPException(404, "Agent not found")
     await db.delete(agent)
     await db.commit()
+
+
+@router.patch("/agents/{agent_id}", response_model=AgentOut)
+async def update_agent(agent_id: str, body: dict, db: AsyncSession = Depends(get_db)):
+    """Update agent config (name, description, system_prompt, temperature, etc.)"""
+    agent = await db.get(Agent, agent_id)
+    if not agent:
+        raise HTTPException(404, "Agent not found")
+    allowed = {"name", "description", "system_prompt", "purpose_tag",
+               "trigger_type", "trigger_config", "temperature", "model_id"}
+    for k, v in body.items():
+        if k in allowed:
+            setattr(agent, k, v)
+    await db.commit()
+    await db.refresh(agent, ["tools"])
+    return agent
 
 
 @router.post("/agents/{agent_id}/assign", response_model=AgentOut)
@@ -164,9 +190,8 @@ async def _get_farm_server(farm_id: str, db: AsyncSession) -> tuple[Server | Non
         return None, ""
     private_key = ""
     if server.ssh_credential_id:
-        cred = await db.get(Credential, server.ssh_credential_id)
-        if cred:
-            private_key = cred.secret
+        from app.routers.credentials import get_credential_secret
+        private_key = await get_credential_secret(server.ssh_credential_id, db)
     return server, private_key
 
 
@@ -229,7 +254,10 @@ async def ws_deploy(websocket: WebSocket, agent_id: str):
             return
 
         server, private_key = await _get_farm_server(agent.farm_id, db)
-        if not server:
+        farm = await db.get(Farm, agent.farm_id)
+
+        # For K8s farms, server is not required
+        if farm and farm.target_type != "kubernetes" and not server:
             await websocket.send_text(json.dumps({
                 "stage": "error",
                 "message": "No server in this farm. Add a server with an SSH credential first.",
@@ -241,34 +269,79 @@ async def ws_deploy(websocket: WebSocket, agent_id: str):
         await db.refresh(agent, ["tools"])
         system_prompt = agent.system_prompt or f"You are {agent.name}, a helpful AI agent."
 
+        # Get farm config
+        target_type      = farm.target_type      if farm else "dedicated_servers"
+        deploy_strategy  = farm.deploy_strategy  if farm else "build"
+        docker_image     = farm.docker_image     if farm else ""
+        registry_user    = farm.registry_user    if farm else ""
+        registry_token   = farm.registry_token   if farm else ""
+        kubeconfig       = farm.kubeconfig       if farm else ""
+
         # Mark as pulling
         agent.status = "pulling"
         await db.commit()
 
         try:
-            async for event in deploy_agent_streaming(
-                host=server.host, ssh_port=server.port,
-                ssh_user=server.ssh_user, private_key_pem=private_key,
-                agent_id=agent.id, agent_name=agent.name,
-                system_prompt=system_prompt, llm=agent.model_name or "",
-                api_key=api_key, temperature=agent.temperature,
-                mcp_urls=_get_mcp_urls(agent),
-            ):
+            # ── Route to K8s or SSH deploy ────────────────────────────────────
+            if target_type == "kubernetes":
+                if not kubeconfig:
+                    await websocket.send_text(json.dumps({
+                        "stage": "error",
+                        "message": "No kubeconfig set for this farm. Add it in Farm → Settings.",
+                    }))
+                    agent.status = "error"
+                    await db.commit()
+                    return
+                if not docker_image:
+                    await websocket.send_text(json.dumps({
+                        "stage": "error",
+                        "message": "Kubernetes deploy requires a Docker image. Set it in Farm → Settings.",
+                    }))
+                    agent.status = "error"
+                    await db.commit()
+                    return
+
+                from app.services.k8s_deploy import deploy_agent_k8s_streaming
+                stream = deploy_agent_k8s_streaming(
+                    kubeconfig=kubeconfig,
+                    agent_id=agent.id, agent_name=agent.name,
+                    system_prompt=system_prompt, llm=agent.model_name or "",
+                    api_key=api_key, temperature=agent.temperature,
+                    docker_image=docker_image,
+                    mcp_urls=_get_mcp_urls(agent),
+                )
+            else:
+                # SSH + Docker deploy (dedicated_servers)
+                stream = deploy_agent_streaming(
+                    host=server.host, ssh_port=server.port,
+                    ssh_user=server.ssh_user, private_key_pem=private_key,
+                    agent_id=agent.id, agent_name=agent.name,
+                    system_prompt=system_prompt, llm=agent.model_name or "",
+                    api_key=api_key, temperature=agent.temperature,
+                    mcp_urls=_get_mcp_urls(agent),
+                    deploy_strategy=deploy_strategy,
+                    docker_image=docker_image,
+                    registry_user=registry_user,
+                    registry_token=registry_token,
+                )
+
+            async for event in stream:
                 try:
-                    await websocket.send_text(json.dumps(event))
+                    await websocket.send_text(json.dumps(event, default=str))
                 except WebSocketDisconnect:
                     log.warning("WS client disconnected during deploy of %s", agent_id)
                     return
 
                 if event["stage"] == "done":
-                    result = event["result"]
+                    result = event.get("result", {})
                     agent.status = "running"
-                    agent.container_id = result["container_id"]
-                    agent.server_host = result["agent_url"]
+                    agent.container_id = result.get("container_id", "")
+                    agent.server_host = result.get("agent_url", "")
                     agent.deployed_at = datetime.now(timezone.utc)
                     server.container_count = (server.container_count or 0) + 1
                     server.status = "online"
                     await db.commit()
+                    break  # Deploy complete — stop processing events
 
                 elif event["stage"] == "error":
                     agent.status = "error"
@@ -288,6 +361,111 @@ async def ws_deploy(websocket: WebSocket, agent_id: str):
                 await websocket.close()
             except Exception:
                 pass
+
+
+@ws_deploy_router.websocket("/ws/agents/{agent_id}/stop")
+async def ws_stop(websocket: WebSocket, agent_id: str):
+    """Stream stop progress — kills the container on the remote server."""
+    await websocket.accept()
+    from app.database import AsyncSessionLocal
+    async with AsyncSessionLocal() as db:
+        agent = await db.get(Agent, agent_id)
+        if not agent:
+            await websocket.send_text(json.dumps({"stage": "error", "message": "Agent not found"}))
+            await websocket.close(); return
+
+        server, private_key = await _get_farm_server(agent.farm_id, db) if agent.farm_id else (None, "")
+        if not server:
+            await websocket.send_text(json.dumps({"stage": "error", "message": "No server found for this agent"}))
+            await websocket.close(); return
+
+        try:
+            async for event in stop_agent_streaming(
+                host=server.host, ssh_port=server.port,
+                ssh_user=server.ssh_user, private_key_pem=private_key,
+                agent_id=agent.id,
+            ):
+                await websocket.send_text(json.dumps(event))
+                if event["stage"] in ("done", "error"):
+                    if event["stage"] == "done":
+                        agent.status = "stopped"
+                        agent.container_id = ""
+                        server.container_count = max(0, (server.container_count or 1) - 1)
+                        await db.commit()
+        except WebSocketDisconnect:
+            pass
+        except Exception as e:
+            try: await websocket.send_text(json.dumps({"stage": "error", "message": str(e)}))
+            except Exception: pass
+        finally:
+            try: await websocket.close()
+            except Exception: pass
+
+
+@ws_deploy_router.websocket("/ws/agents/{agent_id}/restart")
+async def ws_restart(websocket: WebSocket, agent_id: str):
+    """Stream restart — stop then redeploy."""
+    await websocket.accept()
+    from app.database import AsyncSessionLocal
+    async with AsyncSessionLocal() as db:
+        agent = await db.get(Agent, agent_id)
+        if not agent or not agent.farm_id:
+            await websocket.send_text(json.dumps({"stage": "error", "message": "Agent not found or not assigned to a farm"}))
+            await websocket.close(); return
+
+        server, private_key = await _get_farm_server(agent.farm_id, db)
+        if not server:
+            await websocket.send_text(json.dumps({"stage": "error", "message": "No server found for this agent"}))
+            await websocket.close(); return
+
+        api_key = await _get_llm_api_key(agent, db)
+        await db.refresh(agent, ["tools"])
+        system_prompt = agent.system_prompt or f"You are {agent.name}, a helpful AI agent."
+
+        # Phase 1: stop
+        await websocket.send_text(json.dumps({"stage": "info", "message": "── Phase 1: Stopping current container ──"}))
+        async for event in stop_agent_streaming(
+            host=server.host, ssh_port=server.port,
+            ssh_user=server.ssh_user, private_key_pem=private_key,
+            agent_id=agent.id,
+        ):
+            await websocket.send_text(json.dumps(event))
+
+        # Phase 2: redeploy
+        await websocket.send_text(json.dumps({"stage": "info", "message": "── Phase 2: Redeploying ──"}))
+        agent.status = "pulling"
+        await db.commit()
+
+        try:
+            async for event in deploy_agent_streaming(
+                host=server.host, ssh_port=server.port,
+                ssh_user=server.ssh_user, private_key_pem=private_key,
+                agent_id=agent.id, agent_name=agent.name,
+                system_prompt=system_prompt, llm=agent.model_name or "",
+                api_key=api_key, temperature=agent.temperature,
+                mcp_urls=_get_mcp_urls(agent),
+            ):
+                await websocket.send_text(json.dumps(event))
+                if event["stage"] == "done":
+                    result = event["result"]
+                    agent.status = "running"
+                    agent.container_id = result["container_id"]
+                    agent.server_host = result["agent_url"]
+                    agent.deployed_at = datetime.now(timezone.utc)
+                    await db.commit()
+                elif event["stage"] == "error":
+                    agent.status = "error"
+                    await db.commit()
+        except WebSocketDisconnect:
+            pass
+        except Exception as e:
+            agent.status = "error"
+            await db.commit()
+            try: await websocket.send_text(json.dumps({"stage": "error", "message": str(e)}))
+            except Exception: pass
+        finally:
+            try: await websocket.close()
+            except Exception: pass
 
 
 # ── HTTP deploy (fallback — no live log) ─────────────────────────────────────
@@ -443,6 +621,23 @@ async def list_runs(agent_id: str, db: AsyncSession = Depends(get_db)):
     return result.scalars().all()
 
 
+@router.post("/agents/{agent_id}/runs", status_code=201)
+async def create_run(agent_id: str, body: dict, db: AsyncSession = Depends(get_db)):
+    """Called by the agent service after each run completes."""
+    from datetime import datetime, timezone
+    run = AgentRun(
+        agent_id=agent_id,
+        trigger_type=body.get("trigger_type", "manual"),
+        status=body.get("status", "completed"),
+        output=body.get("output", {}),
+        started_at=datetime.fromisoformat(body["started_at"]) if "started_at" in body else datetime.now(timezone.utc),
+        ended_at=datetime.fromisoformat(body["ended_at"]) if "ended_at" in body else datetime.now(timezone.utc),
+    )
+    db.add(run)
+    await db.commit()
+    return {"id": run.id}
+
+
 @router.get("/agents/{agent_id}/logs", response_model=list[LogLineOut])
 async def list_logs(agent_id: str, limit: int = Query(500, le=1000), db: AsyncSession = Depends(get_db)):
     result = await db.execute(
@@ -450,6 +645,63 @@ async def list_logs(agent_id: str, limit: int = Query(500, le=1000), db: AsyncSe
         .order_by(AgentLog.ts.desc()).limit(limit)
     )
     return list(reversed(result.scalars().all()))
+
+
+@router.get("/agents/{agent_id}/docker-logs")
+async def get_docker_logs(
+    agent_id: str,
+    lines: int = Query(200, le=1000),
+    db: AsyncSession = Depends(get_db),
+):
+    """Fetch live Docker container logs via SSH."""
+    agent = await db.get(Agent, agent_id)
+    if not agent:
+        raise HTTPException(404, "Agent not found")
+    if not agent.farm_id or not agent.container_id:
+        return {"logs": [], "error": "Agent not deployed"}
+
+    server, private_key = await _get_farm_server(agent.farm_id, db)
+    if not server:
+        return {"logs": [], "error": "No server found"}
+
+    container_name = f"agent-{agent_id[:8]}"
+
+    def fetch_logs():
+        from app.services.ssh_deploy import _ssh_connect, _exec_quiet
+        try:
+            client = _ssh_connect(server.host, server.port, server.ssh_user, private_key)
+            try:
+                _, out = _exec_quiet(
+                    client,
+                    f"docker logs --tail {lines} --timestamps {container_name} 2>&1",
+                    timeout=15,
+                )
+                return out
+            finally:
+                client.close()
+        except Exception as e:
+            return f"Error fetching logs: {e}"
+
+    import asyncio
+    loop = asyncio.get_event_loop()
+    raw = await loop.run_in_executor(None, fetch_logs)
+
+    # Parse docker log lines into structured format
+    log_lines = []
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        # Docker timestamps format: 2024-01-01T00:00:00.000000000Z message
+        parts = line.split(" ", 1)
+        if len(parts) == 2 and "T" in parts[0]:
+            ts, msg = parts
+            level = "error" if "ERROR" in msg or "error" in msg else \
+                    "warn"  if "WARN"  in msg or "warning" in msg else "info"
+            log_lines.append({"ts": ts, "level": level, "message": msg})
+        else:
+            log_lines.append({"ts": "", "level": "info", "message": line})
+
+    return {"logs": log_lines, "container": container_name}
 
 
 @router.get("/agents/{agent_id}/service-status")

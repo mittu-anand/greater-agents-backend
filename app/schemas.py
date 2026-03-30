@@ -9,11 +9,20 @@ class FarmBase(BaseModel):
     name: str
     description: str = ""
     target_type: str
+    deploy_strategy: str = "build"   # "build" | "pull"
+    docker_image: str = ""
+    registry_user: str = ""
+    registry_token: str = ""
 
 class FarmCreate(FarmBase): pass
 class FarmUpdate(BaseModel):
     name: str | None = None
     description: str | None = None
+    deploy_strategy: str | None = None
+    docker_image: str | None = None
+    registry_user: str | None = None
+    registry_token: str | None = None
+    kubeconfig: str | None = None
 
 class FarmOut(FarmBase):
     model_config = ConfigDict(from_attributes=True)
