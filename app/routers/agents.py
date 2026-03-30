@@ -80,7 +80,17 @@ async def create_agent(body: AgentCreate, db: AsyncSession = Depends(get_db)):
     db.add(agent)
     await db.flush()
     for t in body.tools:
-        db.add(AgentTool(agent_id=agent.id, **t))
+        # Wizard sends {tool_id, tool_type, config} — map to AgentTool fields
+        tool_id = t.get("tool_id", "")
+        db.add(AgentTool(
+            agent_id=agent.id,
+            tool_type=t.get("tool_type", "mcp"),
+            name=tool_id,
+            display_name=t.get("display_name", tool_id),
+            config=t.get("config", {}),
+            source_type=t.get("source_type"),
+            source_id=tool_id,
+        ))
     agent.tool_count = len(body.tools)
     await db.commit()
     await db.refresh(agent, ["tools"])
@@ -103,6 +113,22 @@ async def delete_agent(agent_id: str, db: AsyncSession = Depends(get_db)):
         raise HTTPException(404, "Agent not found")
     await db.delete(agent)
     await db.commit()
+
+
+@router.patch("/agents/{agent_id}", response_model=AgentOut)
+async def update_agent(agent_id: str, body: dict, db: AsyncSession = Depends(get_db)):
+    """Update agent config (name, description, system_prompt, temperature, etc.)"""
+    agent = await db.get(Agent, agent_id)
+    if not agent:
+        raise HTTPException(404, "Agent not found")
+    allowed = {"name", "description", "system_prompt", "purpose_tag",
+               "trigger_type", "trigger_config", "temperature", "model_id"}
+    for k, v in body.items():
+        if k in allowed:
+            setattr(agent, k, v)
+    await db.commit()
+    await db.refresh(agent, ["tools"])
+    return agent
 
 
 @router.post("/agents/{agent_id}/assign", response_model=AgentOut)
@@ -164,9 +190,8 @@ async def _get_farm_server(farm_id: str, db: AsyncSession) -> tuple[Server | Non
         return None, ""
     private_key = ""
     if server.ssh_credential_id:
-        cred = await db.get(Credential, server.ssh_credential_id)
-        if cred:
-            private_key = cred.secret
+        from app.routers.credentials import get_credential_secret
+        private_key = await get_credential_secret(server.ssh_credential_id, db)
     return server, private_key
 
 
@@ -229,7 +254,10 @@ async def ws_deploy(websocket: WebSocket, agent_id: str):
             return
 
         server, private_key = await _get_farm_server(agent.farm_id, db)
-        if not server:
+        farm = await db.get(Farm, agent.farm_id)
+
+        # For K8s farms, server is not required
+        if farm and farm.target_type != "kubernetes" and not server:
             await websocket.send_text(json.dumps({
                 "stage": "error",
                 "message": "No server in this farm. Add a server with an SSH credential first.",
@@ -241,30 +269,63 @@ async def ws_deploy(websocket: WebSocket, agent_id: str):
         await db.refresh(agent, ["tools"])
         system_prompt = agent.system_prompt or f"You are {agent.name}, a helpful AI agent."
 
-        # Get farm deploy config
-        farm = await db.get(Farm, agent.farm_id)
+        # Get farm config
+        target_type      = farm.target_type      if farm else "dedicated_servers"
         deploy_strategy  = farm.deploy_strategy  if farm else "build"
         docker_image     = farm.docker_image     if farm else ""
         registry_user    = farm.registry_user    if farm else ""
         registry_token   = farm.registry_token   if farm else ""
+        kubeconfig       = farm.kubeconfig       if farm else ""
 
         # Mark as pulling
         agent.status = "pulling"
         await db.commit()
 
         try:
-            async for event in deploy_agent_streaming(
-                host=server.host, ssh_port=server.port,
-                ssh_user=server.ssh_user, private_key_pem=private_key,
-                agent_id=agent.id, agent_name=agent.name,
-                system_prompt=system_prompt, llm=agent.model_name or "",
-                api_key=api_key, temperature=agent.temperature,
-                mcp_urls=_get_mcp_urls(agent),
-                deploy_strategy=deploy_strategy,
-                docker_image=docker_image,
-                registry_user=registry_user,
-                registry_token=registry_token,
-            ):
+            # ── Route to K8s or SSH deploy ────────────────────────────────────
+            if target_type == "kubernetes":
+                if not kubeconfig:
+                    await websocket.send_text(json.dumps({
+                        "stage": "error",
+                        "message": "No kubeconfig set for this farm. Add it in Farm → Settings.",
+                    }))
+                    agent.status = "error"
+                    await db.commit()
+                    return
+                if not docker_image:
+                    await websocket.send_text(json.dumps({
+                        "stage": "error",
+                        "message": "Kubernetes deploy requires a Docker image. Set it in Farm → Settings.",
+                    }))
+                    agent.status = "error"
+                    await db.commit()
+                    return
+
+                from app.services.k8s_deploy import deploy_agent_k8s_streaming
+                stream = deploy_agent_k8s_streaming(
+                    kubeconfig=kubeconfig,
+                    agent_id=agent.id, agent_name=agent.name,
+                    system_prompt=system_prompt, llm=agent.model_name or "",
+                    api_key=api_key, temperature=agent.temperature,
+                    docker_image=docker_image,
+                    mcp_urls=_get_mcp_urls(agent),
+                )
+            else:
+                # SSH + Docker deploy (dedicated_servers)
+                stream = deploy_agent_streaming(
+                    host=server.host, ssh_port=server.port,
+                    ssh_user=server.ssh_user, private_key_pem=private_key,
+                    agent_id=agent.id, agent_name=agent.name,
+                    system_prompt=system_prompt, llm=agent.model_name or "",
+                    api_key=api_key, temperature=agent.temperature,
+                    mcp_urls=_get_mcp_urls(agent),
+                    deploy_strategy=deploy_strategy,
+                    docker_image=docker_image,
+                    registry_user=registry_user,
+                    registry_token=registry_token,
+                )
+
+            async for event in stream:
                 try:
                     await websocket.send_text(json.dumps(event, default=str))
                 except WebSocketDisconnect:
@@ -558,6 +619,23 @@ async def list_runs(agent_id: str, db: AsyncSession = Depends(get_db)):
         select(AgentRun).where(AgentRun.agent_id == agent_id).order_by(AgentRun.started_at.desc())
     )
     return result.scalars().all()
+
+
+@router.post("/agents/{agent_id}/runs", status_code=201)
+async def create_run(agent_id: str, body: dict, db: AsyncSession = Depends(get_db)):
+    """Called by the agent service after each run completes."""
+    from datetime import datetime, timezone
+    run = AgentRun(
+        agent_id=agent_id,
+        trigger_type=body.get("trigger_type", "manual"),
+        status=body.get("status", "completed"),
+        output=body.get("output", {}),
+        started_at=datetime.fromisoformat(body["started_at"]) if "started_at" in body else datetime.now(timezone.utc),
+        ended_at=datetime.fromisoformat(body["ended_at"]) if "ended_at" in body else datetime.now(timezone.utc),
+    )
+    db.add(run)
+    await db.commit()
+    return {"id": run.id}
 
 
 @router.get("/agents/{agent_id}/logs", response_model=list[LogLineOut])

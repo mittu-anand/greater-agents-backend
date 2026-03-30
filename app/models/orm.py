@@ -34,6 +34,7 @@ class Farm(Base):
     docker_image:     Mapped[str]      = mapped_column(String, default="")        # e.g. ghcr.io/org/agent-service:latest
     registry_user:    Mapped[str]      = mapped_column(String, default="")
     registry_token:   Mapped[str]      = mapped_column(Text, default="")
+    kubeconfig:       Mapped[str]      = mapped_column(Text, default="")   # YAML kubeconfig for kubernetes farms
     created_at:       Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
 
     agents:      Mapped[list["Agent"]]      = relationship(back_populates="farm", foreign_keys="Agent.farm_id")

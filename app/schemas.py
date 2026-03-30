@@ -22,6 +22,7 @@ class FarmUpdate(BaseModel):
     docker_image: str | None = None
     registry_user: str | None = None
     registry_token: str | None = None
+    kubeconfig: str | None = None
 
 class FarmOut(FarmBase):
     model_config = ConfigDict(from_attributes=True)

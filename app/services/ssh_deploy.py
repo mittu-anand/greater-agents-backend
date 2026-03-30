@@ -296,6 +296,8 @@ def _deploy_sync(
                 if code != 0:
                     raise SSHDeployError(f"Registry login failed: {out}")
                 ok("Registry login successful")
+            else:
+                info("No registry credentials — pulling public image…")
 
             info(f"Pulling image {docker_image} …")
             cmd(f"docker pull {docker_image}")
@@ -343,6 +345,7 @@ def _deploy_sync(
             "AGENT_API_KEY":     api_key,
             "AGENT_TEMPERATURE": str(temperature),
             "PORT":              "8001",
+            "BACKEND_URL":       os.getenv("BACKEND_URL", ""),
         }
         if mcp_urls:
             env_vars["MCP_SERVER_URLS"] = ",".join(mcp_urls)

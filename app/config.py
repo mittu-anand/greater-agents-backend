@@ -32,6 +32,9 @@ class Settings(BaseSettings):
     FRONTEND_URL: str = "http://localhost:5174"
     BACKEND_URL: str = "http://localhost:3001"
 
+    # Credential service
+    CREDENTIAL_SERVICE_URL: str = "http://localhost:8002"
+
     @property
     def cors_list(self) -> list[str]:
         return [o.strip() for o in self.CORS_ORIGINS.split(",")]
